@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 """
-InboxHit SMTP connector
-=======================
+InboxHit SMTP connector (with Resend HTTPS API bridge for Render)
+================================================================
 
 A small HTTPS API that lets the InboxHit web app verify SMTP credentials and send
 email. Browsers cannot speak SMTP, so this service does it on their behalf.
-
-Deploy it on any publicly reachable host (see README.md) and point the web app at it.
-
-    GET  /health   liveness probe and version (no authentication)
-    POST /verify   log in to an SMTP server with the supplied credentials
-    POST /send     send one message through the supplied SMTP server
-
-SMTP credentials travel in the request body, exist only for the duration of the
-request, and are never logged or written to disk.
+Includes an automatic HTTPS bridge for Resend so free cloud hosts that block
+outbound SMTP ports (like Render) can still verify and send via Resend.
 """
 from __future__ import annotations
 
@@ -21,6 +14,7 @@ import base64
 import binascii
 import hmac
 import ipaddress
+import json
 import logging
 import mimetypes
 import os
@@ -30,6 +24,8 @@ import socket
 import ssl
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from email.message import EmailMessage
@@ -42,7 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 log = logging.getLogger("inboxhit.connector")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -135,6 +131,80 @@ def guard(request: Request) -> None:
 
 
 # ----------------------------------------------------------------------------
+# Resend HTTPS API Bridge (bypasses Render blocked SMTP ports)
+# ----------------------------------------------------------------------------
+def is_resend(host: str) -> bool:
+    cleaned = host.strip().lower().removeprefix("https://").removeprefix("http://").rstrip("/")
+    return cleaned in {"smtp.resend.com", "api.resend.com", "resend.com"}
+
+
+def verify_resend(api_key: str) -> None:
+    req = urllib.request.Request(
+        "https://api.resend.com/domains",
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "User-Agent": "InboxHit-Connector/1.1",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status >= 400:
+                raise ApiError(401, "Resend rejected the API key.")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise ApiError(401, "Invalid Resend API key. Check that you pasted the full re_... key.") from None
+        raise ApiError(502, f"Resend API error ({e.code}).") from None
+    except Exception as e:
+        raise ApiError(502, f"Could not reach Resend API: {e}") from None
+
+
+def send_via_resend(body: SendRequest, sender: str, to: list[str], cc: list[str], bcc: list[str]) -> str:
+    payload: dict = {
+        "from": body.sender,
+        "to": to,
+        "subject": body.subject,
+        "text": body.body,
+    }
+    if cc:
+        payload["cc"] = cc
+    if bcc:
+        payload["bcc"] = bcc
+    if body.attachments:
+        payload["attachments"] = [
+            {
+                "filename": re.sub(r"[\x00-\x1f\\/]", "_", item.name)[:200],
+                "content": item.data,
+            }
+            for item in body.attachments
+        ]
+
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {body.password.strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": "InboxHit-Connector/1.1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("id", make_msgid(domain=sender.split("@", 1)[1]))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", "replace")
+        try:
+            msg = json.loads(err_body).get("message", err_body)
+        except Exception:
+            msg = err_body
+        raise ApiError(e.code if 400 <= e.code < 500 else 502, f"Resend error: {msg[:200]}") from None
+    except Exception as e:
+        raise ApiError(502, f"Could not send via Resend API: {e}") from None
+
+
+# ----------------------------------------------------------------------------
 # SMTP connection (SSRF-safe: only public addresses, pinned after DNS lookup)
 # ----------------------------------------------------------------------------
 def resolve_public(host: str) -> str:
@@ -202,7 +272,6 @@ def open_smtp(c: Smtp) -> smtplib.SMTP:
         try:
             smtp.login(c.username, c.password)
         except smtplib.SMTPServerDisconnected:
-            # Gmail and Yahoo hang up instead of answering "535" when sign-in is refused.
             raise ApiError(
                 401,
                 "The SMTP server closed the connection while signing in. This usually means the username "
@@ -312,6 +381,11 @@ def health():
 @app.post("/verify")
 def verify(body: Smtp, request: Request):
     guard(request)
+    if is_resend(body.host):
+        verify_resend(body.password)
+        log.info("verify ok via Resend HTTPS API")
+        return {"ok": True, "message": "Signed in to Resend"}
+
     with connection(body) as smtp:
         smtp.noop()
     log.info("verify ok host=%s port=%s", body.host, body.port)
@@ -339,6 +413,21 @@ def send(body: SendRequest, request: Request):
             raise ApiError(422, f"{label} must be a single line.")
     sender = clean_address(parseaddr(body.sender)[1], "Sender")
 
+    total = 0
+    for item in body.attachments:
+        try:
+            raw = base64.b64decode(item.data, validate=True)
+        except (binascii.Error, ValueError):
+            raise ApiError(422, f"Attachment {item.name[:60]!r} is not valid base64.") from None
+        total += len(raw)
+        if total > MAX_ATTACHMENT_BYTES:
+            raise ApiError(413, "Attachments are limited to 5 MB per message.")
+
+    if is_resend(body.host):
+        msg_id = send_via_resend(body, sender, to, cc, bcc)
+        log.info("sent via Resend HTTPS API recipients=%d", len(recipients))
+        return {"ok": True, "messageId": msg_id, "recipients": len(recipients)}
+
     message = EmailMessage()
     try:
         message["From"] = body.sender
@@ -352,15 +441,8 @@ def send(body: SendRequest, request: Request):
     message["Message-ID"] = make_msgid(domain=sender.split("@", 1)[1])
     message.set_content(body.body)
 
-    total = 0
     for item in body.attachments:
-        try:
-            raw = base64.b64decode(item.data, validate=True)
-        except (binascii.Error, ValueError):
-            raise ApiError(422, f"Attachment {item.name[:60]!r} is not valid base64.") from None
-        total += len(raw)
-        if total > MAX_ATTACHMENT_BYTES:
-            raise ApiError(413, "Attachments are limited to 5 MB per message.")
+        raw = base64.b64decode(item.data, validate=True)
         name = re.sub(r"[\x00-\x1f\\/]", "_", item.name)[:200]
         maintype, _, subtype = (mimetypes.guess_type(name)[0] or "application/octet-stream").partition("/")
         message.add_attachment(raw, maintype=maintype, subtype=subtype or "octet-stream", filename=name)
